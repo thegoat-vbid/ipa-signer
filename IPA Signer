@@ -1,0 +1,107 @@
+/*
+ * IPA Signer server — no npm dependencies, Node 20+.
+ *
+ * Flow:  POST /api/session            -> opens a private upload session
+ *        PUT  /api/session/:id/:kind  -> streams ipa / p12 / profile / dylib to disk
+ *        POST /api/sign               -> runs zsign, publishes the signed IPA
+ *        GET  /m/:id.plist            -> install manifest (itms-services)
+ *        GET  /d/:id/:name            -> signed IPA download (Range supported)
+ *
+ * Inputs are deleted when signing ends. Signed IPAs are deleted after
+ * SIGNED_TTL_MIN minutes.
+ */
+
+import http from 'node:http';
+import crypto from 'node:crypto';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { spawn } from 'node:child_process';
+import { Transform } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import { createReadStream, createWriteStream, readFileSync, readdirSync, promises as fsp } from 'node:fs';
+import { parseIpaInfo } from './public/ipa-info.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const env = process.env;
+const num = (v, d) => (v !== undefined && v !== '' && Number.isFinite(Number(v)) ? Number(v) : d);
+const MB = 1024 * 1024;
+
+const C = {
+  port: num(env.PORT, 8080),
+  host: env.HOST || '0.0.0.0',
+  publicUrl: (env.PUBLIC_URL || '').replace(/\/+$/, ''),
+  dataDir: path.resolve(env.DATA_DIR || path.join(__dirname, 'data')),
+  zsign: env.ZSIGN_BIN || 'zsign',
+  zipLevel: Math.min(9, Math.max(0, num(env.ZSIGN_ZIP_LEVEL, 1))),
+  maxIpa: num(env.MAX_IPA_MB, 500) * MB,
+  maxDylib: num(env.MAX_DYLIB_MB, 50) * MB,
+  maxSmall: 5 * MB,
+  concurrency: Math.max(1, num(env.MAX_CONCURRENT_SIGNS, 2)),
+  maxQueue: Math.max(0, num(env.MAX_QUEUE, 10)),
+  signedTtl: num(env.SIGNED_TTL_MIN, 60) * 60_000,
+  sessionTtl: num(env.SESSION_TTL_MIN, 45) * 60_000,
+  retryWindow: 10 * 60_000,
+  maxAttempts: 3,
+  signTimeout: num(env.SIGN_TIMEOUT_SEC, 600) * 1000,
+  maxOpenSessions: num(env.MAX_OPEN_SESSIONS, 100),
+  trustProxy: env.TRUST_PROXY === '1',
+  ratePerHour: num(env.RATE_LIMIT_PER_HOUR, 20),
+  turnstileSite: env.TURNSTILE_SITE_KEY || '',
+  turnstileSecret: env.TURNSTILE_SECRET || '',
+  turnstileUrl: env.TURNSTILE_VERIFY_URL || 'https://challenges.cloudflare.com/turnstile/v0/siteverify',
+  payhipSecrets: (env.PAYHIP_PRODUCT_SECRETS || '').split(',').map((s) => s.trim()).filter(Boolean),
+  payhipBase: (env.PAYHIP_API_BASE || 'https://payhip.com/api/v2').replace(/\/+$/, ''),
+  licenseMaxUses: num(env.LICENSE_MAX_USES, 0),
+  brand: env.BRAND_NAME || 'IPA Signer',
+  contactEmail: env.CONTACT_EMAIL || '',
+  storeUrl: env.STORE_URL || '',
+  storeNote: env.STORE_NOTE || '',
+  reportWebhook: env.REPORT_WEBHOOK_URL || '',
+};
+
+const dirs = {
+  tmp: path.join(C.dataDir, 'tmp'),
+  signed: path.join(C.dataDir, 'signed'),
+  stats: path.join(C.dataDir, 'stats.json'),
+  reports: path.join(C.dataDir, 'reports.jsonl'),
+  public: path.join(__dirname, 'public'),
+};
+
+const log = (...a) => console.log(new Date().toISOString(), ...a);
+const randomId = () => crypto.randomBytes(16).toString('hex');
+const ID_RE = /^[a-f0-9]{32}$/;
+const BUNDLE_RE = /^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$/;
+
+const MACHO_MAGICS = new Set([0xfeedface, 0xfeedfacf, 0xcefaedfe, 0xcffaedfe, 0xcafebabe, 0xbebafeca]);
+const isMachO = (b) => b.length >= 4 && MACHO_MAGICS.has(b.readUInt32BE(0));
+
+if (!!C.turnstileSite !== !!C.turnstileSecret) {
+  log('WARNING: set both TURNSTILE_SITE_KEY and TURNSTILE_SECRET to enable the captcha. It is disabled.');
+  C.turnstileSite = '';
+  C.turnstileSecret = '';
+}
+
+/* ---------- small helpers ---------- */
+
+class HttpError extends Error {
+  constructor(status, message, code) {
+    super(message);
+    this.status = status;
+    this.code = code;
+  }
+}
+
+const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+
+function sendJson(res, status, obj) {
+  const body = JSON.stringify(obj);
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': Buffer.byteLength(body),
+    'Cache-Control': 'no-store',
+  });
+  res.end(body);
+}
+
+async function readJson(req, limit = 8192) {
+  const
